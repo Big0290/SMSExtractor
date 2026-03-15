@@ -1,0 +1,34 @@
+# Extracted output — contains message data, device info, attachments
+output/
+exhibits/
+*.pdf
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+
+# IDE and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Streamlit (may cache data locally in some configs)
+.streamlit/secrets.toml
+
+# Temporary files
+*.tmp
+*.temp
+*.log

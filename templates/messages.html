@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>iMessage Export — {{ chat.chat_identifier }}</title>
+<style>
+    /* ── Page setup ── */
+    @page {
+        size: letter;
+        margin: 2cm 1.5cm 2.5cm 1.5cm;
+        @top-center {
+            content: "CONFIDENTIAL — LEGAL EXHIBIT";
+            font-size: 8pt;
+            color: #888;
+            font-family: "Helvetica Neue", Arial, sans-serif;
+        }
+        @bottom-left {
+            content: "Exported: {{ export_date }}";
+            font-size: 7pt;
+            color: #999;
+            font-family: "Helvetica Neue", Arial, sans-serif;
+        }
+        @bottom-right {
+            content: "Page " counter(page) " of " counter(pages);
+            font-size: 7pt;
+            color: #999;
+            font-family: "Helvetica Neue", Arial, sans-serif;
+        }
+    }
+
+    /* ── Emoji font (unicode-range so digits stay in Helvetica) ── */
+    @font-face {
+        font-family: "EmojiFallback";
+        src: local("Apple Color Emoji"), local("Segoe UI Emoji"), local("Noto Color Emoji");
+        unicode-range: U+1F300-1F9FF, U+2600-26FF, U+2700-27BF, U+1F600-1F64F, U+1F400-1F4FF, U+1F1E0-1F1FF, U+203C, U+2049, U+2122, U+2139, U+2194-2199, U+21A9-21AA, U+231A-231B, U+23CF, U+23E9-23FA, U+25AA-25FE, U+2614-2615, U+2648-2653, U+267F, U+2693, U+26A1, U+26AA-26AB, U+26BD-26BE, U+26C4-26C5, U+26CE, U+26D4, U+26EA, U+26F2-26F3, U+26F5, U+26FA, U+26FD, U+2702-270D, U+270F, U+2712, U+2714, U+2716, U+271D, U+2721, U+2728, U+2733-2734, U+2744, U+2747, U+274C, U+274E, U+2753-2755, U+2757, U+2763-2764, U+2795-2797, U+27A1, U+27B0, U+27BF, U+2B05-2B07, U+2B1B-2B1C, U+2B50, U+2B55, U+3030, U+303D, U+3297, U+3299;
+    }
+
+    /* ── Base ── */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+        font-family: "Helvetica Neue", Arial, "EmojiFallback", sans-serif;
+        font-size: 10pt;
+        line-height: 1.4;
+        color: #1d1d1f;
+        background: #fff;
+    }
+
+    /* ── Cover page ── */
+    .cover {
+        page-break-after: always;
+        padding: 3cm 1cm;
+    }
+    .cover h1 {
+        font-size: 22pt;
+        margin-bottom: 0.5cm;
+        border-bottom: 2px solid #333;
+        padding-bottom: 0.3cm;
+    }
+    .cover h2 {
+        font-size: 14pt;
+        color: #555;
+        margin-bottom: 1cm;
+    }
+    .cover-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-bottom: 0.8cm;
+    }
+    .cover-table td {
+        padding: 4pt 8pt;
+        border-bottom: 1px solid #eee;
+        vertical-align: top;
+    }
+    .cover-table td:first-child {
+        font-weight: bold;
+        width: 40%;
+        color: #555;
+    }
+    .cover .legal-notice {
+        margin-top: 1.5cm;
+        padding: 0.5cm;
+        border: 1px solid #ccc;
+        background: #f9f9f9;
+        font-size: 8pt;
+        color: #666;
+    }
+
+    /* ── Messages ── */
+    .messages {
+        max-width: 100%;
+    }
+    .date-separator {
+        text-align: center;
+        margin: 12pt 0 8pt;
+        font-size: 8pt;
+        color: #888;
+        font-weight: 600;
+    }
+    .message-row {
+        display: flex;
+        margin-bottom: 4pt;
+        page-break-inside: avoid;
+    }
+    .message-row.sent { justify-content: flex-end; }
+    .message-row.received { justify-content: flex-start; }
+
+    .bubble-wrapper {
+        max-width: 70%;
+    }
+    .sender-label {
+        font-size: 7pt;
+        color: #888;
+        margin-bottom: 1pt;
+        margin-left: 10pt;
+    }
+    .message-row.sent .sender-label {
+        text-align: right;
+        margin-right: 10pt;
+        margin-left: 0;
+    }
+    .bubble {
+        padding: 7pt 11pt;
+        border-radius: 14pt;
+        word-wrap: break-word;
+        position: relative;
+    }
+    .sent .bubble {
+        background: #007aff;
+        color: white;
+        border-bottom-right-radius: 4pt;
+    }
+    .received .bubble {
+        background: #e9e9eb;
+        color: #1d1d1f;
+        border-bottom-left-radius: 4pt;
+    }
+
+    /* ── Metadata line ── */
+    .meta {
+        font-size: 6.5pt;
+        color: #999;
+        margin-top: 2pt;
+        padding: 0 10pt;
+    }
+    .message-row.sent .meta { text-align: right; }
+    .meta .guid {
+        font-family: "Courier New", monospace;
+        font-size: 5.5pt;
+        color: #bbb;
+    }
+
+    /* ── Reactions ── */
+    .reactions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 3pt;
+        margin-top: 2pt;
+        padding: 0 10pt;
+    }
+    .message-row.sent .reactions { justify-content: flex-end; }
+    .reaction-badge {
+        font-size: 7pt;
+        background: #f0f0f0;
+        border: 1px solid #ddd;
+        border-radius: 8pt;
+        padding: 1pt 5pt;
+        color: #555;
+    }
+
+    /* ── Attachments ── */
+    .attachment {
+        margin-top: 4pt;
+    }
+    .attachment img {
+        max-width: 100%;
+        max-height: 300pt;
+        border-radius: 8pt;
+        display: block;
+    }
+    .attachment-file {
+        font-size: 7.5pt;
+        background: #f5f5f5;
+        border: 1px solid #ddd;
+        border-radius: 6pt;
+        padding: 5pt 8pt;
+        margin-top: 3pt;
+        color: #555;
+    }
+    .attachment-file .att-name { font-weight: 600; color: #333; }
+    .attachment-meta {
+        font-size: 6pt;
+        color: #aaa;
+        margin-top: 1pt;
+    }
+
+    /* ── Service badge ── */
+    .service-badge {
+        display: inline-block;
+        font-size: 6pt;
+        padding: 1pt 4pt;
+        border-radius: 3pt;
+        margin-left: 4pt;
+    }
+    .service-badge.imessage { background: #e3f0ff; color: #007aff; }
+    .service-badge.sms { background: #e8f5e9; color: #43a047; }
+</style>
+</head>
+<body>
+
+<!-- ════════════ COVER PAGE ════════════ -->
+<div class="cover">
+    <h1>iMessage / SMS Export</h1>
+    <h2>Conversation: {{ (chat.display_name or chat.chat_identifier) | pdf_safe }}</h2>
+
+    <table class="cover-table">
+        <tr><td>Chat Identifier</td><td>{{ chat.chat_identifier }}</td></tr>
+        <tr><td>Chat Type</td><td>{{ "Group Chat" if chat.is_group else "Individual" }}</td></tr>
+        <tr><td>Participants</td><td>{{ chat.participants | map('pdf_safe') | join(", ") }}</td></tr>
+        <tr><td>Total Messages</td><td>{{ messages | length }}</td></tr>
+        {% if date_range_start %}<tr><td>Date Range</td><td>{{ date_range_start }} — {{ date_range_end }}</td></tr>{% endif %}
+    </table>
+
+    <h3 style="margin-top: 0.8cm; margin-bottom: 0.3cm;">Device &amp; Backup Information</h3>
+    <table class="cover-table">
+        <tr><td>Device Name</td><td>{{ device.device_name or "N/A" }}</td></tr>
+        <tr><td>Phone Number</td><td>{{ device.phone_number or "N/A" }}</td></tr>
+        <tr><td>iOS Version</td><td>{{ device.ios_version or "N/A" }}</td></tr>
+        <tr><td>Product Type</td><td>{{ device.product_type or "N/A" }}</td></tr>
+        <tr><td>Serial Number</td><td>{{ device.serial_number or "N/A" }}</td></tr>
+        <tr><td>UDID</td><td style="font-family: monospace; font-size: 8pt;">{{ device.udid or "N/A" }}</td></tr>
+        <tr><td>Backup Date</td><td>{{ device.backup_date or "N/A" }}</td></tr>
+    </table>
+
+    <h3 style="margin-top: 0.8cm; margin-bottom: 0.3cm;">Forensic Integrity</h3>
+    <table class="cover-table">
+        <tr><td>Source Database</td><td>sms.db</td></tr>
+        <tr><td>SHA-256 Hash</td><td style="font-family: monospace; font-size: 7pt; word-break: break-all;">{{ db_sha256 }}</td></tr>
+        <tr><td>Export Date/Time</td><td>{{ export_date }}</td></tr>
+        <tr><td>Export Tool</td><td>SMSExtractor v1.0</td></tr>
+    </table>
+
+    <table class="cover-table">
+        <tr><td>Display Timezone</td><td>{{ tz_label }}</td></tr>
+    </table>
+
+    <div class="legal-notice">
+        <strong>Notice:</strong> This document was generated by an automated extraction tool
+        reading directly from an unmodified local iOS backup. The SHA-256 hash above can be used
+        to verify the integrity of the source database. No message content was altered during extraction.
+        All timestamps are displayed in <strong>{{ tz_label }}</strong>.
+        The original data is stored in UTC; conversion to local time was applied at export.
+        Attachments are embedded or referenced with their individual file hashes where available.
+    </div>
+</div>
+
+<!-- ════════════ MESSAGES ════════════ -->
+<div class="messages">
+{% set ns = namespace(last_date='') %}
+{% for msg in messages %}
+    {# Date separator – use local date #}
+    {% set msg_date = msg.timestamp | localdate %}
+    {% if msg_date != ns.last_date %}
+        {% set ns.last_date = msg_date %}
+        <div class="date-separator">── {{ msg_date }} ──</div>
+    {% endif %}
+
+    <div class="message-row {{ 'sent' if msg.is_from_me else 'received' }}">
+        <div class="bubble-wrapper">
+            {# Sender label for group chats or received messages #}
+            {% if msg.is_group and not msg.is_from_me %}
+                <div class="sender-label">{{ msg.sender | pdf_safe }}</div>
+            {% endif %}
+
+            <div class="bubble">
+                {% if msg.subject %}
+                <div class="message-subject" style="font-size:8pt;opacity:0.9;margin-bottom:4pt;">Subject: {{ msg.subject | pdf_safe }}</div>
+                {% endif %}
+                {# Attachments inside bubble #}
+                {% for att in msg.attachments %}
+                <div class="attachment">
+                    {% if att.is_image and att.base64_data %}
+                        <img src="data:{{ att.mime_type }};base64,{{ att.base64_data }}"
+                             alt="{{ att.transfer_name | pdf_clean_att }}">
+                    {% else %}
+                        <div class="attachment-file">
+                            📎 <span class="att-name">{{ att.transfer_name | pdf_clean_att }}</span> ({{ att.mime_type }}, {{ (att.total_bytes / 1024) | round(1) }} KB)
+                            {% if att.error_note %}
+                            <div class="attachment-meta" style="color:#c00;">{{ att.error_note }}</div>
+                            {% elif att.file_sha256 %}
+                            <div class="attachment-meta">SHA-256: {{ att.file_sha256 }}</div>
+                            {% endif %}
+                        </div>
+                    {% endif %}
+                </div>
+                {% endfor %}
+
+                {# Message text #}
+                {% if msg.text %}
+                    {{ msg.text | pdf_safe }}
+                {% elif not msg.attachments %}
+                    <em style="opacity: 0.6;">[No content]</em>
+                {% endif %}
+            </div>
+
+            {# Reactions #}
+            {% if msg.reactions %}
+            <div class="reactions">
+                {% for rxn in msg.reactions %}
+                    {% if rxn.reaction_type < 3000 %}
+                    <span class="reaction-badge">
+                        {{ rxn.emoji | pdf_safe }} {{ rxn.sender if not rxn.is_from_me else "Me" }}
+                        {% if rxn.timestamp %}· {{ rxn.timestamp | rxn_time }}{% endif %}
+                    </span>
+                    {% endif %}
+                {% endfor %}
+            </div>
+            {% endif %}
+
+            {# Metadata – local time #}
+            <div class="meta">
+                {{ msg.timestamp | localtime }}
+                {% if msg.is_from_me %}
+                    {% if msg.date_delivered %} · Delivered {{ msg.date_delivered | localtime_short }}{% endif %}
+                    {% if msg.date_read %} · Read {{ msg.date_read | localtime_short }}{% endif %}
+                {% endif %}
+                <span class="service-badge {{ msg.service | lower }}">{{ msg.service }}</span>
+                <br>
+                <span class="guid">{{ msg.guid }}</span>
+            </div>
+        </div>
+    </div>
+{% endfor %}
+</div>
+
+</body>
+</html>
