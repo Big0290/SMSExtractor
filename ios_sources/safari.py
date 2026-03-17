@@ -67,18 +67,39 @@ def extract_safari_history(handle: BackupHandle) -> list[SafariVisit]:
         ]
 
         if "history_items" in tables:
-            rows = conn.execute("""
-                SELECT url, title, visit_time
-                FROM history_items
-                ORDER BY visit_time DESC
-                LIMIT 10000
-            """).fetchall()
+            cols = {
+                c[1] for c in conn.execute(
+                    "PRAGMA table_info(history_items)"
+                ).fetchall()
+            }
+            # Schema varies by iOS version: some have url+title+visit_time in
+            # history_items; others use history_visits for title/visit_time.
+            if "title" in cols and "visit_time" in cols:
+                query = """
+                    SELECT url, title, visit_time FROM history_items
+                    ORDER BY visit_time DESC LIMIT 10000
+                """
+            elif "history_visits" in tables:
+                query = """
+                    SELECT hi.url, hv.title, hv.visit_time
+                    FROM history_items hi
+                    JOIN history_visits hv ON hv.history_item = hi.id
+                    ORDER BY hv.visit_time DESC LIMIT 10000
+                """
+            else:
+                query = """
+                    SELECT url, NULL AS title, NULL AS visit_time
+                    FROM history_items LIMIT 10000
+                """
+            rows = conn.execute(query).fetchall()
             for r in rows:
                 ts = r["visit_time"]
                 dt = None
                 if ts is not None:
                     try:
-                        dt = datetime.fromtimestamp(ts + 978307200, tz=timezone.utc)
+                        dt = datetime.fromtimestamp(
+                            ts + 978307200, tz=timezone.utc
+                        )
                     except (ValueError, OSError):
                         pass
                 records.append(SafariVisit(
