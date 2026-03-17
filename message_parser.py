@@ -17,6 +17,13 @@ from typing import Optional
 
 from backup_reader import BackupHandle
 
+try:
+    from PIL import Image
+    from pillow_heif import register_heif_opener
+except ImportError:
+    Image = None  # type: ignore[misc, assignment]
+    register_heif_opener = None  # type: ignore[misc, assignment]
+
 # Apple epoch: 2001-01-01 00:00:00 UTC
 APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
@@ -99,7 +106,8 @@ class Message:
     associated_message_type: int = 0
     subject: Optional[str] = None
     thread_originator_guid: Optional[str] = None
-    _has_attributed_body: bool = False  # True if attributedBody blob existed
+    has_attributed_body: bool = False  # True if attributedBody blob existed
+    is_recovered: bool = False  # True if recovered from WAL/deleted data
 
 
 @dataclass
@@ -218,8 +226,9 @@ def _extract_attributed_body_text(blob: Optional[bytes]) -> Optional[str]:
             for c in candidates:
                 if not _is_uuid_like(c):
                     return c
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, ImportError) as e:
+            print(f"Error parsing attributedBody: {e}")
+            return None
 
     # ── Method 2: Typedstream – exact class+marker patterns ──
     for marker in (b"NSString\x01+", b"NSMutableString\x01+"):
@@ -236,8 +245,8 @@ def _extract_attributed_body_text(blob: Optional[bytes]) -> Optional[str]:
             text = blob[text_start:text_end].decode("utf-8", errors="replace")
             if text.strip():
                 return text
-        except Exception:
-            continue
+        except (UnicodeDecodeError, ValueError, TypeError):
+            pass
 
     # ── Method 3: Broad \x01+ scan ──
     # In the typedstream format the \x01+ (0x01 0x2B) marker precedes the
@@ -257,7 +266,7 @@ def _extract_attributed_body_text(blob: Optional[bytes]) -> Optional[str]:
                 text = blob[text_start:text_end].decode("utf-8", errors="replace")
                 if text.strip():
                     return text
-            except Exception:
+            except (UnicodeDecodeError, ValueError, TypeError):
                 pass
         search_start = idx + 2
 
@@ -274,10 +283,9 @@ def _file_sha256(path: Path) -> str:
 
 def _heic_to_jpeg_base64(heic_path: Path) -> tuple[str, str, str]:
     """Convert HEIC image to JPEG. Returns (base64_data, mime_type, error_note)."""
+    if Image is None or register_heif_opener is None:
+        return "", "", "HEIC conversion failed"
     try:
-        from PIL import Image
-        from pillow_heif import register_heif_opener
-
         register_heif_opener()
         with Image.open(heic_path) as img:
             if img.mode in ("RGBA", "P"):
@@ -285,7 +293,8 @@ def _heic_to_jpeg_base64(heic_path: Path) -> tuple[str, str, str]:
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=90)
             return base64.b64encode(buf.getvalue()).decode("ascii"), "image/jpeg", ""
-    except Exception:
+    except (OSError, ValueError, TypeError, ImportError) as e:
+        print(f"Error converting HEIC to JPEG: {e}")
         return "", "", "HEIC conversion failed"
 
 
@@ -307,7 +316,7 @@ def list_chats(handle: BackupHandle) -> list[ChatInfo]:
 
     chats = []
     for r in rows:
-        is_group = (r["style"] == 43)  # 43 = group chat, 45 = individual
+        is_group = r["style"] == 43  # 43 = group chat, 45 = individual
         participants = []
         handles = conn.execute("""
             SELECT h.id FROM handle h
@@ -328,23 +337,66 @@ def list_chats(handle: BackupHandle) -> list[ChatInfo]:
     return chats
 
 
+def load_attachments_for_messages(
+    _handle: BackupHandle,
+    messages: list[Message],
+) -> None:
+    """Load base64 data for image attachments of the given messages. Mutates in place.
+    Use this to avoid loading all images into memory when processing large chats.
+    Skips attachments that already have base64_data.
+    """
+    for msg in messages:
+        for att in msg.attachments:
+            if not att.is_image or att.base64_data:
+                continue
+            if not att.backup_path or not att.backup_path.exists():
+                att.error_note = "Not found in backup"
+                continue
+            att.file_sha256 = _file_sha256(att.backup_path)
+            is_heic = (
+                att.mime_type in ("image/heic", "image/heic-sequence")
+                or (att.filename or "").lower().endswith(".heic")
+            )
+            if is_heic:
+                att.base64_data, att.mime_type, att.error_note = (
+                    _heic_to_jpeg_base64(att.backup_path)
+                )
+            else:
+                with open(att.backup_path, "rb") as f:
+                    att.base64_data = base64.b64encode(f.read()).decode("ascii")
+
+
 def get_messages(
     handle: BackupHandle,
     chat_identifier: Optional[str] = None,
     chat_id: Optional[int] = None,
     date_from: Optional[datetime] = None,
     date_to: Optional[datetime] = None,
+    load_attachments: bool = True,
+    search: Optional[str] = None,
+    sender: Optional[str] = None,
+    attachments_only: bool = False,
+    service: Optional[str] = None,
 ) -> tuple[ChatInfo, list[Message]]:
-    """Fetch all messages for a given chat, with reactions and attachments resolved."""
+    """Fetch all messages for a given chat, with reactions and attachments resolved.
+
+    When load_attachments=False, Attachment objects have metadata but no base64_data.
+    Use load_attachments_for_messages() to load images for a subset when needed.
+    This avoids memory exhaustion for large chats with many images.
+    """
     conn = sqlite3.connect(str(handle.sms_db_path))
     conn.row_factory = sqlite3.Row
 
     # Resolve chat
+    _chat_cols = "ROWID, chat_identifier, display_name, group_id, style"
     if chat_id is not None:
-        chat_row = conn.execute("SELECT ROWID, chat_identifier, display_name, group_id, style FROM chat WHERE ROWID = ?", (chat_id,)).fetchone()
+        chat_row = conn.execute(
+            f"SELECT {_chat_cols} FROM chat WHERE ROWID = ?",
+            (chat_id,),
+        ).fetchone()
     elif chat_identifier is not None:
         chat_row = conn.execute(
-            "SELECT ROWID, chat_identifier, display_name, group_id, style FROM chat WHERE chat_identifier LIKE ?",
+            f"SELECT {_chat_cols} FROM chat WHERE chat_identifier LIKE ?",
             (f"%{chat_identifier}%",),
         ).fetchone()
     else:
@@ -355,7 +407,7 @@ def get_messages(
         raise ValueError(f"Chat not found: {chat_identifier or chat_id}")
 
     cid = chat_row["ROWID"]
-    is_group = (chat_row["style"] == 43)
+    is_group = chat_row["style"] == 43
 
     # Get participants
     handles = conn.execute("""
@@ -444,7 +496,7 @@ def get_messages(
             associated_message_type=r["associated_message_type"] or 0,
             subject=r["subject"],
             thread_originator_guid=r["thread_originator_guid"],
-            _has_attributed_body=has_attributed_body,
+            has_attributed_body=has_attributed_body,
         )
 
         if msg.associated_message_type in REACTION_MAP:
@@ -476,7 +528,7 @@ def get_messages(
                 timestamp=_apple_ts_to_datetime(r["date"]),
             ))
 
-    # Resolve attachments
+    # Resolve attachments (metadata always; base64 only when load_attachments=True)
     for msg in all_messages:
         att_rows = conn.execute("""
             SELECT a.ROWID, a.filename, a.mime_type, a.transfer_name, a.total_bytes
@@ -487,7 +539,8 @@ def get_messages(
 
         for ar in att_rows:
             filename = ar["filename"] or ""
-            mime = ar["mime_type"] or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            guessed = mimetypes.guess_type(filename)[0]
+            mime = ar["mime_type"] or guessed or "application/octet-stream"
             is_image = mime.startswith("image/")
             backup_path = handle.resolve_attachment_path(filename) if filename else None
 
@@ -502,21 +555,29 @@ def get_messages(
                 is_image=is_image,
             )
 
-            # Embed images as base64 for the HTML template
-            if backup_path and backup_path.exists():
-                att.file_sha256 = _file_sha256(backup_path)
-                if is_image:
-                    is_heic = (
-                        mime in ("image/heic", "image/heic-sequence")
-                        or filename.lower().endswith(".heic")
-                    )
-                    if is_heic:
-                        att.base64_data, att.mime_type, att.error_note = _heic_to_jpeg_base64(backup_path)
-                    else:
-                        with open(backup_path, "rb") as f:
-                            att.base64_data = base64.b64encode(f.read()).decode("ascii")
+            if load_attachments:
+                # Embed images as base64 for the HTML template
+                if backup_path and backup_path.exists():
+                    att.file_sha256 = _file_sha256(backup_path)
+                    if is_image:
+                        is_heic = (
+                            mime in ("image/heic", "image/heic-sequence")
+                            or filename.lower().endswith(".heic")
+                        )
+                        if is_heic:
+                            att.base64_data, att.mime_type, att.error_note = (
+                                _heic_to_jpeg_base64(backup_path)
+                            )
+                        else:
+                            with open(backup_path, "rb") as f:
+                                att.base64_data = base64.b64encode(f.read()).decode("ascii")
+                else:
+                    if is_image:
+                        att.error_note = "Not found in backup"
             else:
-                if is_image:
+                # Metadata only; base64/file_sha256 loaded later via load_attachments_for_messages
+                path_missing = not backup_path or not backup_path.exists()
+                if is_image and path_missing:
                     att.error_note = "Not found in backup"
 
             msg.attachments.append(att)
@@ -527,8 +588,39 @@ def get_messages(
     # won't be silently dropped.
     all_messages = [
         m for m in all_messages
-        if m.text or m.attachments or m._has_attributed_body
+        if m.text or m.attachments or m.has_attributed_body
     ]
+
+    # Apply post-query filters
+    if search:
+        search_lower = search.lower()
+        try:
+            pattern = re.compile(search, re.IGNORECASE)
+            all_messages = [
+                m for m in all_messages
+                if m.text and pattern.search(m.text)
+            ]
+        except re.error:
+            all_messages = [
+                m for m in all_messages
+                if m.text and search_lower in m.text.lower()
+            ]
+    if sender:
+        sender_lower = sender.lower().strip()
+        all_messages = [
+            m for m in all_messages
+            if (m.sender or "").lower().strip() == sender_lower
+        ]
+    if attachments_only:
+        all_messages = [m for m in all_messages if m.attachments]
+    if service:
+        svc = service.lower()
+        if svc in ("imessage", "ims"):
+            all_messages = [m for m in all_messages if (m.service or "").lower() == "imessage"]
+        elif svc == "sms":
+            all_messages = [m for m in all_messages if (m.service or "").lower() == "sms"]
+        else:
+            all_messages = [m for m in all_messages if (m.service or "").lower() == svc]
 
     conn.close()
     return chat_info, all_messages

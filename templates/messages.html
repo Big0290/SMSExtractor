@@ -208,6 +208,7 @@
 <body>
 
 <!-- ════════════ COVER PAGE ════════════ -->
+{% if not chunk_only %}
 <div class="cover">
     <h1>iMessage / SMS Export</h1>
     <h2>Conversation: {{ (chat.display_name or chat.chat_identifier) | pdf_safe }}</h2>
@@ -216,7 +217,7 @@
         <tr><td>Chat Identifier</td><td>{{ chat.chat_identifier }}</td></tr>
         <tr><td>Chat Type</td><td>{{ "Group Chat" if chat.is_group else "Individual" }}</td></tr>
         <tr><td>Participants</td><td>{{ chat.participants | map('pdf_safe') | join(", ") }}</td></tr>
-        <tr><td>Total Messages</td><td>{{ messages | length }}</td></tr>
+        <tr><td>Total Messages</td><td>{{ total_message_count | default(messages | length) }}</td></tr>
         {% if date_range_start %}<tr><td>Date Range</td><td>{{ date_range_start }} — {{ date_range_end }}</td></tr>{% endif %}
     </table>
 
@@ -234,9 +235,12 @@
     <h3 style="margin-top: 0.8cm; margin-bottom: 0.3cm;">Forensic Integrity</h3>
     <table class="cover-table">
         <tr><td>Source Database</td><td>sms.db</td></tr>
-        <tr><td>SHA-256 Hash</td><td style="font-family: monospace; font-size: 7pt; word-break: break-all;">{{ db_sha256 }}</td></tr>
+        <tr><td>sms.db SHA-256</td><td style="font-family: monospace; font-size: 7pt; word-break: break-all;">{{ db_sha256 }}</td></tr>
+        {% if manifest_sha256 %}
+        <tr><td>Manifest.db SHA-256</td><td style="font-family: monospace; font-size: 7pt; word-break: break-all;">{{ manifest_sha256 }}</td></tr>
+        {% endif %}
         <tr><td>Export Date/Time</td><td>{{ export_date }}</td></tr>
-        <tr><td>Export Tool</td><td>SMSExtractor v1.0</td></tr>
+        <tr><td>Export Tool</td><td>SMSExtractor</td></tr>
     </table>
 
     <table class="cover-table">
@@ -252,8 +256,10 @@
         Attachments are embedded or referenced with their individual file hashes where available.
     </div>
 </div>
+{% endif %}
 
 <!-- ════════════ MESSAGES ════════════ -->
+{% if messages %}
 <div class="messages">
 {% set ns = namespace(last_date='') %}
 {% for msg in messages %}
@@ -331,6 +337,7 @@
     </div>
 {% endfor %}
 </div>
+{% endif %}
 
 </body>
 </html>

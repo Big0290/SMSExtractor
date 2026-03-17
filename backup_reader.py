@@ -10,12 +10,31 @@ import plistlib
 import shutil
 import sqlite3
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Default macOS backup location
-DEFAULT_BACKUP_ROOT = Path.home() / "Library" / "Application Support" / "MobileSync" / "Backup"
+try:
+    from iphone_backup_decrypt import EncryptedBackup, RelativePath
+    from iphone_backup_decrypt import google_iphone_dataprotection
+    from iphone_backup_decrypt import utils as ibd_utils
+except ImportError:
+    EncryptedBackup = None  # type: ignore[misc, assignment]
+    RelativePath = None  # type: ignore[misc, assignment]
+    google_iphone_dataprotection = None  # type: ignore[misc, assignment]
+    ibd_utils = None  # type: ignore[misc, assignment]
+
+# Default backup location (macOS). Override with IOS_BACKUP_ROOT env var.
+# Windows: %APPDATA%\Apple Computer\MobileSync\Backup
+def _default_backup_root() -> Path:
+    root = os.environ.get("IOS_BACKUP_ROOT")
+    if root:
+        return Path(root)
+    # macOS default
+    return Path.home() / "Library" / "Application Support" / "MobileSync" / "Backup"
+
+
+DEFAULT_BACKUP_ROOT = _default_backup_root()
 
 
 @dataclass
@@ -39,9 +58,15 @@ class BackupHandle:
     sms_db_path: Path  # temp copy of sms.db (decrypted if needed)
     sms_db_sha256: str
     manifest_conn: sqlite3.Connection
+    manifest_db_sha256: str = ""  # SHA-256 of Manifest.db for chain of custody
     is_encrypted: bool = False
     _encrypted_backup: object = None  # EncryptedBackup instance when encrypted
     _tmpdir: str = ""
+
+    @property
+    def encrypted_backup(self) -> object:
+        """EncryptedBackup instance when backup is encrypted; None otherwise."""
+        return self._encrypted_backup
 
     def resolve_attachment_path(self, relative_path: str) -> Optional[Path]:
         """Resolve an attachment's original iOS path to its file in the backup.
@@ -114,7 +139,8 @@ class BackupHandle:
         out_path.write_bytes(data)
         return out_path
 
-    def close(self):
+    def close(self) -> None:
+        """Close the manifest connection and clean up temporary files."""
         self.manifest_conn.close()
         if self._tmpdir:
             shutil.rmtree(self._tmpdir, ignore_errors=True)
@@ -230,26 +256,23 @@ def _extract_file_lenient(eb, relative_path: str, domain: str) -> Optional[bytes
 
     The upstream library raises AssertionError when the decrypted size doesn't
     exactly match the manifest's recorded size.  This is common for SQLite DBs
-    whose WAL was merged during the backup.  We replicate the decryption logic
+    whose WAL was merged during the backup.      We replicate the decryption logic
     but return the data even if the sizes differ.
     """
-    import os
-    try:
-        from iphone_backup_decrypt import utils as ibd_utils
-        from iphone_backup_decrypt import google_iphone_dataprotection
-    except ImportError:
+    if ibd_utils is None or google_iphone_dataprotection is None:
         return None
 
     # Look up the file in the decrypted manifest.
     # We open our own connection with check_same_thread=False instead of using
     # eb.manifest_db_cursor(), which holds an internal connection that is not
     # safe to use across Streamlit's threads.
+    # iphone_backup_decrypt.EncryptedBackup uses internal attributes; no public API.
     try:
-        manifest_path = eb._temp_decrypted_manifest_db_path
+        manifest_path = eb._temp_decrypted_manifest_db_path  # pylint: disable=protected-access
     except AttributeError:
         # Manifest hasn't been decrypted yet – force it
-        eb._decrypt_manifest_db_file()
-        manifest_path = eb._temp_decrypted_manifest_db_path
+        eb._decrypt_manifest_db_file()  # pylint: disable=protected-access
+        manifest_path = eb._temp_decrypted_manifest_db_path  # pylint: disable=protected-access
 
     conn = sqlite3.connect(manifest_path, check_same_thread=False)
     try:
@@ -265,10 +288,14 @@ def _extract_file_lenient(eb, relative_path: str, domain: str) -> Optional[bytes
     if file_plist.encryption_key is None:
         return None
 
-    eb._read_and_unlock_keybag()
-    inner_key = eb._keybag.unwrapKeyForClass(file_plist.protection_class, file_plist.encryption_key)
+    eb._read_and_unlock_keybag()  # pylint: disable=protected-access
+    inner_key = eb._keybag.unwrapKeyForClass(  # pylint: disable=protected-access
+        file_plist.protection_class, file_plist.encryption_key
+    )
 
-    filename_in_backup = os.path.join(eb._backup_directory, file_id[:2], file_id)
+    filename_in_backup = os.path.join(  # pylint: disable=protected-access
+        eb._backup_directory, file_id[:2], file_id
+    )
     with open(filename_in_backup, "rb") as fh:
         encrypted_data = fh.read()
 
@@ -283,7 +310,14 @@ def _extract_file_lenient(eb, relative_path: str, domain: str) -> Optional[bytes
     return file_bytes
 
 
-def _open_encrypted_backup(backup_dir: Path, passphrase: Optional[str], tmpdir: str) -> BackupHandle:
+def extract_file_lenient(eb, relative_path: str, domain: str) -> Optional[bytes]:
+    """Decrypt a file from an encrypted backup (public API for ios_sources, contacts, etc.)."""
+    return _extract_file_lenient(eb, relative_path, domain)
+
+
+def _open_encrypted_backup(
+    backup_dir: Path, passphrase: Optional[str], tmpdir: str
+) -> BackupHandle:
     """Open an encrypted backup using iphone-backup-decrypt."""
     if not passphrase:
         raise ValueError(
@@ -291,9 +325,7 @@ def _open_encrypted_backup(backup_dir: Path, passphrase: Optional[str], tmpdir: 
             "(This is the password you set in Finder/iTunes when enabling encrypted backups.)"
         )
 
-    try:
-        from iphone_backup_decrypt import EncryptedBackup, RelativePath
-    except ImportError:
+    if EncryptedBackup is None or RelativePath is None:
         raise ImportError(
             "The 'iphone-backup-decrypt' package is required for encrypted backups.\n"
             "Install it with: pip install iphone-backup-decrypt"
@@ -307,7 +339,7 @@ def _open_encrypted_backup(backup_dir: Path, passphrase: Optional[str], tmpdir: 
         sms_bytes = eb.extract_file_as_bytes(
             RelativePath.TEXT_MESSAGES, domain_like="HomeDomain"
         )
-    except (AssertionError, Exception) as e:
+    except (AssertionError, Exception) as e:  # pylint: disable=broad-except
         # The library does a strict file-size check that fails when SQLite WAL
         # journals are merged during backup (common with sms.db).  Fall back to
         # lenient extraction that skips the size assertion.
@@ -315,10 +347,10 @@ def _open_encrypted_backup(backup_dir: Path, passphrase: Optional[str], tmpdir: 
             sms_bytes = _extract_file_lenient(eb, RelativePath.TEXT_MESSAGES, "HomeDomain")
             if sms_bytes is None:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-                raise FileNotFoundError(f"Could not decrypt sms.db: {e}")
+                raise FileNotFoundError(f"Could not decrypt sms.db: {e}") from e
         else:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            raise FileNotFoundError(f"Could not decrypt sms.db: {e}")
+            raise FileNotFoundError(f"Could not decrypt sms.db: {e}") from e
 
     tmp_sms.write_bytes(sms_bytes)
     _verify_sqlite_integrity(tmp_sms)
@@ -326,9 +358,15 @@ def _open_encrypted_backup(backup_dir: Path, passphrase: Optional[str], tmpdir: 
 
     # Get a connection to the decrypted manifest DB for attachment lookups
     # Ensure the manifest is decrypted first, then connect to the temp copy
-    eb._decrypt_manifest_db_file()
-    manifest_conn = sqlite3.connect(eb._temp_decrypted_manifest_db_path, check_same_thread=False)
+    # iphone_backup_decrypt.EncryptedBackup uses internal attributes; no public API.
+    eb._decrypt_manifest_db_file()  # pylint: disable=protected-access
+    manifest_conn = sqlite3.connect(  # pylint: disable=protected-access
+        eb._temp_decrypted_manifest_db_path, check_same_thread=False
+    )
     manifest_conn.row_factory = sqlite3.Row
+    manifest_db_hash = _sha256(  # pylint: disable=protected-access
+        Path(eb._temp_decrypted_manifest_db_path)
+    )
 
     device_info = _read_device_info(backup_dir)
 
@@ -338,6 +376,7 @@ def _open_encrypted_backup(backup_dir: Path, passphrase: Optional[str], tmpdir: 
         sms_db_path=tmp_sms,
         sms_db_sha256=db_hash,
         manifest_conn=manifest_conn,
+        manifest_db_sha256=manifest_db_hash,
         is_encrypted=True,
         _encrypted_backup=eb,
         _tmpdir=tmpdir,
@@ -366,6 +405,7 @@ def _open_unencrypted_backup(backup_dir: Path, tmpdir: str) -> BackupHandle:
     shutil.copy2(str(sms_backup_path), str(tmp_sms))
     _verify_sqlite_integrity(tmp_sms)
     db_hash = _sha256(sms_backup_path)
+    manifest_db_hash = _sha256(manifest_path)
 
     device_info = _read_device_info(backup_dir)
 
@@ -375,6 +415,7 @@ def _open_unencrypted_backup(backup_dir: Path, tmpdir: str) -> BackupHandle:
         sms_db_path=tmp_sms,
         sms_db_sha256=db_hash,
         manifest_conn=manifest_conn,
+        manifest_db_sha256=manifest_db_hash,
         is_encrypted=False,
         _tmpdir=tmpdir,
     )
